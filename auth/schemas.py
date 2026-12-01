@@ -3,7 +3,7 @@
 from typing import Literal, Optional
 
 from fastapi_users import schemas
-from pydantic import EmailStr, Field, field_validator, model_validator
+from pydantic import EmailStr, Field, StrictBool, field_validator, model_validator
 
 # Explicitly define allowed roles
 UserRole = Literal["company", "agency", "professional", "admin"]
@@ -43,6 +43,8 @@ class UserRead(schemas.BaseUser[int]):
 class UserCreate(schemas.BaseUserCreate):
     password: str = Field(min_length=12, max_length=128)
     profession_category: Optional[str] = None
+    marketing_campaign: Optional[Literal["linkedin", "facebook", "instagram"]] = None
+    marketing_consent: StrictBool = False
 
     @model_validator(mode="before")
     @classmethod
