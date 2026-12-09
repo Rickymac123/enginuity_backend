@@ -299,3 +299,17 @@ def send_review_reminders(
     from app.quickbooks_work import process_pending
     process_pending(session)
     return {"sent": sent + notifications["sent"], "failed": failed + notifications["failed"], "candidates": len(verifications), "notifications": notifications}
+
+
+@router.post("/internal/jobs/private-backup")
+def private_document_backup(
+    session: Session = Depends(get_session),
+    x_job_secret: str = Header(default=""),
+) -> Dict[str, Any]:
+    if not REMINDER_JOB_SECRET or not secrets.compare_digest(x_job_secret, REMINDER_JOB_SECRET):
+        raise HTTPException(status_code=401, detail="UNAUTHORIZED")
+    from app.private_backups import run_daily_backup
+    try:
+        return run_daily_backup(session)
+    except Exception:
+        raise HTTPException(status_code=503, detail="PRIVATE_BACKUP_FAILED") from None
