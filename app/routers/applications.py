@@ -94,9 +94,9 @@ def _rate_match(job: JobPost, talent: Talent) -> bool:
     return True
 
 
-def _job_talent_match(job: JobPost, talent: Talent, qualifications: List[Qualification]) -> dict:
+def _job_talent_match(job: JobPost, talent: Talent, qualifications: List[Qualification], coordinates=None) -> dict:
     from app.routers.company_matches import _match_details
-    return _match_details(job, talent, qualifications)
+    return _match_details(job, talent, qualifications, coordinates)
 
 
 # ===================== APPLICATIONS (PROFESSIONAL APPLY) =====================
@@ -284,11 +284,13 @@ def list_applications_for_job(
     for q in qualifications:
         qualifications_map.setdefault(q.talent_id, []).append(q)
 
+    from app.work_radius import lookup_postcodes
+    coordinates = lookup_postcodes([job.postcode] + [t.postcode for t in talents])
     out: List[dict] = []
     for a in apps:
         t = talent_map.get(a.talent_id)
         t_quals = qualifications_map.get(a.talent_id, [])
-        match_info = _job_talent_match(job, t, t_quals) if t else {
+        match_info = _job_talent_match(job, t, t_quals, coordinates) if t else {
             "match_percentage": 0,
             "match_reasons": [],
             "mismatch_reasons": [],

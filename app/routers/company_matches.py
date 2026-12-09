@@ -14,6 +14,7 @@ from auth.models import User
 
 from models.jobpost import JobPost
 from models.talent import Talent
+from app.work_radius import lookup_postcodes, radius_details
 
 router = APIRouter(tags=["company_matches"])
 
@@ -168,7 +169,8 @@ def _travel_flags_match(job: JobPost, talent: Talent) -> bool:
     return True
 
 
-def _match_details(job: JobPost, talent: Talent, qualifications=None) -> dict:
+def _match_details(job: JobPost, talent: Talent, qualifications=None, coordinates=None) -> dict:
+    radius = radius_details(job, talent, coordinates)
     # Percentage of the weighted criteria actually supplied, not a probability
     # of hiring success. Missing profile information never earns a match.
     criteria = [
@@ -178,7 +180,7 @@ def _match_details(job: JobPost, talent: Talent, qualifications=None) -> dict:
         (bool(_norm(job.industry)), 10, _industry_matches(job, talent), "Industry match"),
         (bool(_norm(job.experience_level)), 8, _experience_matches(job, talent), "Experience fit"),
         (bool(_norm(job.ir35_type)), 5, _ir35_matches(job, talent), "IR35 fit"),
-        (bool(_norm(job.location) or _norm(job.postcode)), 5, _location_matches(job, talent), "Location text overlap"),
+        (bool(_norm(job.postcode)), 5, radius["within_work_radius"] is True, "Within preferred work radius"),
         (any(v is not None for v in [job.day_rate_min, job.day_rate_max, job.hourly_rate_min, job.hourly_rate_max]), 8, _rate_fits(job, talent), "Rate fit"),
         (job.requires_travel, 1, talent.willing_to_travel, "Travel ready"),
         (job.requires_vehicle, 1, talent.has_vehicle, "Has vehicle"),
@@ -208,7 +210,7 @@ def _match_details(job: JobPost, talent: Talent, qualifications=None) -> dict:
             earned += 5
             reasons.append("Required qualifications listed (verify evidence)")
     return {"match_percentage": round(100 * earned / total) if total else 0,
-            "match_reasons": reasons, "mismatch_reasons": gaps}
+            "match_reasons": reasons, "mismatch_reasons": gaps, **radius}
 
 
 def _score_match(job: JobPost, talent: Talent, qualifications=None) -> tuple[int, List[str]]:
@@ -269,6 +271,7 @@ def get_company_job_matches(
 
     results: List[dict] = []
 
+    candidates = []
     for talent in talents:
         owner = session.get(User, talent.user_id) if talent.user_id else None
         if not owner or not owner.is_active or not owner.is_verified:
@@ -291,12 +294,21 @@ def get_company_job_matches(
         if not _travel_flags_match(job, talent):
             continue
 
-        score, reasons = _score_match(job, talent, qualifications)
+        candidates.append((talent, qualifications))
+
+    coordinates = lookup_postcodes([job.postcode] + [t.postcode for t, _ in candidates]) if candidates else {}
+    for talent, qualifications in candidates:
+        details = _match_details(job, talent, qualifications, coordinates)
+        score, reasons = details["match_percentage"], details["match_reasons"]
 
         results.append(
             {
                 "talent_id": talent.id,
                 "score": score,
+                "distance_miles": details["distance_miles"],
+                "within_work_radius": details["within_work_radius"],
+                "radius_status": details["radius_status"],
+                "mismatch_reasons": details["mismatch_reasons"],
                 "match_reasons": reasons,
                 "talent_skills": talent.skills,
 

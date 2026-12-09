@@ -1,5 +1,6 @@
 import os, json, time, hmac, hashlib
 from datetime import datetime, timedelta
+from dateutil.relativedelta import relativedelta
 import pytest
 from sqlmodel import select
 from tests.test_agency_assurance import agency_context
@@ -28,7 +29,10 @@ def test_offer_once_shared_cap_and_expiry(ctx):
  assert c.post('/billing/redeem',json={'uk_business':True,'code':'bad'}).status_code==400
  assert c.post('/billing/redeem',json={'uk_business':True,'code':' founders100 '}).json()['access']=='founder'
  assert c.post('/billing/redeem',json={'uk_business':True,'code':'FOUNDERS100'}).status_code==409
- grant=s.get(LaunchRedemption,1);assert 89<(grant.expires_at-datetime.utcnow()).days<93
+ grant=s.get(LaunchRedemption,1)
+ # Calendar months vary in length, especially across February.
+ expected=grant.redeemed_at+relativedelta(months=3)
+ assert abs((grant.expires_at-expected).total_seconds()) < 2
  grant.expires_at=datetime.utcnow()-timedelta(seconds=1);s.add(grant);s.commit()
  assert access(s,u[0])=='subscription_required'
  assert c.get('/agency/booking-requests').status_code==200

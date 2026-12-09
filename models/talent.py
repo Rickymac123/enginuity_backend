@@ -1,6 +1,6 @@
 from typing import Optional
 from datetime import datetime, date
-from pydantic import BaseModel, StrictBool, model_validator
+from pydantic import BaseModel, StrictBool, model_validator, field_validator
 from zoneinfo import ZoneInfo
 from sqlmodel import SQLModel, Field
 
@@ -49,7 +49,13 @@ class Talent(TalentBase, table=True):
 
 
 class TalentCreate(TalentBase):
-    pass
+    @field_validator("work_radius_miles", mode="before")
+    @classmethod
+    def validate_work_radius(cls, value):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 1000):
+            raise ValueError("Work radius must be a whole number from 0 to 1000 miles, or left blank.")
+        return value
+
 
 
 class TalentRead(SQLModel):
@@ -93,6 +99,13 @@ class TalentRead(SQLModel):
 
 
 class TalentUpdate(SQLModel):
+    @field_validator("work_radius_miles", mode="before")
+    @classmethod
+    def validate_work_radius(cls, value):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 1000):
+            raise ValueError("Work radius must be a whole number from 0 to 1000 miles, or left blank.")
+        return value
+
     first_name: Optional[str] = None
     last_name: Optional[str] = None
 
