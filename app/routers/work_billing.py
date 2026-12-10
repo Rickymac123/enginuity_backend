@@ -10,7 +10,7 @@ from auth.deps import current_user, require_admin
 from auth.models import User
 from models.booking import Booking
 from models.talent import Talent
-from models.work_billing import WorkBillingSettings, BookingRate, WorkTimesheet, WorkInvoice, QuickBooksClient, QuickBooksConnection
+from models.work_billing import WorkBillingSettings, BookingRate, WorkTimesheet, WorkInvoice, QuickBooksClient, QuickBooksConnection, ContractorInvoice
 from app.work_billing import authorised_booking, owner, charge, pence, audit, validate_entries, LONDON
 from app.notifications import enqueue
 
@@ -37,6 +37,9 @@ class Mapping(Revision):
     customer_id: str = Field(pattern=r'^\d+$')
     invoice_email: EmailStr
 
+def contractor_view(row):
+    return {k:getattr(row,k) for k in ('id','version','invoice_number','issue_date','net_pence','vat_pence','vat_number','status','correction_reason','submitted_at','reviewed_at')}
+
 def view(session,user,sheet):
     booking=session.get(Booking,sheet.booking_id);role=owner(user,booking,session.get(Talent,booking.talent_id))
     data={k:getattr(sheet,k) for k in ('id','booking_id','week_start','status','revision','total_minutes','correction_reason','approved_at','unit')}
@@ -48,6 +51,9 @@ def view(session,user,sheet):
     if inv and role in ('company','admin'):
         data['invoice']={k:getattr(inv,k) for k in ('id','status','invoice_number','issue_date','due_date','net_pence','vat_pence','balance_pence')}
         if role=='admin':data['invoice']['last_error']=inv.last_error
+    if role in ('admin','supplier'):
+        data['contractor_net_pence']=charge(sheet.total_minutes,sheet.contractor_pence,0,sheet.unit,sheet.day_minutes)[1]
+        data['contractor_invoices']=[contractor_view(r) for r in session.exec(select(ContractorInvoice).where(ContractorInvoice.timesheet_id==sheet.id).order_by(ContractorInvoice.version.desc())).all()]
     return data
 
 @router.get('')
@@ -201,3 +207,92 @@ def reconcile_invoice(iid:int,admin:User=Depends(require_admin),session:Session=
     else:row.status='created'
     session.add(row);audit(session,admin,'invoice',iid,'reconciled',{'provider_id':row.provider_id,'status':row.status});session.commit()
     return {'status':row.status}
+
+
+# Supplier invoices are private submissions for manual RMC review, never bills or payments.
+from fastapi import UploadFile, File, Form
+from fastapi.responses import Response
+from uuid import uuid4
+from app.storage.r2 import r2_client, private_bucket_name
+MAX_INVOICE_BYTES=4*1024*1024
+
+def supplier_sheet(session,user,sid):
+    sheet=session.get(WorkTimesheet,sid)
+    if not sheet:raise HTTPException(404,'Timesheet not found')
+    _,role=authorised_booking(session,user,sheet.booking_id)
+    if role not in ('supplier','admin'):raise HTTPException(404,'Invoice not found')
+    session.refresh(sheet)
+    return sheet,role
+
+@router.post('/timesheets/{sid}/contractor-invoices')
+def submit_contractor_invoice(sid:int,invoice_number:str=Form(...),issue_date:date=Form(...),vat_registered:bool=Form(False),vat_number:str=Form(''),expected_version:int=Form(0),file:UploadFile=File(...),user:User=Depends(current_user),session:Session=Depends(get_session)):
+    sheet,role=supplier_sheet(session,user,sid)
+    if role!='supplier':raise HTTPException(403,'Only the booked contractor or agency can submit their invoice')
+    if sheet.status!='approved':raise HTTPException(409,'The timesheet must be approved first')
+    # Serialise a supplier's uploads across bookings to prevent duplicate invoice references.
+    session.exec(select(User).where(User.id==user.id).with_for_update()).one()
+    last=session.exec(select(ContractorInvoice).where(ContractorInvoice.timesheet_id==sid).order_by(ContractorInvoice.version.desc())).first()
+    if (last.version if last else 0)!=expected_version or (last and last.status!='returned'):
+        raise HTTPException(409,'Reload before submitting. An invoice is already under review or accepted.')
+    if last and last.version>=10:raise HTTPException(409,'Contact RMC to review this invoice; ten versions are already retained')
+    number=invoice_number.strip()
+    if not number or len(number)>80 or any(ord(c)<32 for c in number):raise HTTPException(422,'Enter an invoice number of up to 80 characters')
+    if issue_date>datetime.now(LONDON).date():raise HTTPException(422,'Invoice date cannot be in the future')
+    vat_number=vat_number.strip().upper().replace(' ','')
+    import re
+    if vat_registered and not re.fullmatch(r'(GB)?[0-9]{9}([0-9]{3})?',vat_number):raise HTTPException(422,'Enter your UK VAT registration number')
+    previous=session.exec(select(ContractorInvoice).where(ContractorInvoice.supplier_id==user.id,ContractorInvoice.timesheet_id!=sid)).all()
+    if any(r.invoice_number.casefold()==number.casefold() for r in previous):raise HTTPException(409,'This invoice number has already been used for another timesheet')
+    data=file.file.read(MAX_INVOICE_BYTES+1)
+    if file.content_type!='application/pdf' or not data.startswith(b'%PDF-') or b'%%EOF' not in data[-1024:] or len(data)>MAX_INVOICE_BYTES:
+        raise HTTPException(422,'Upload your invoice as a PDF up to 4 MB')
+    net=charge(sheet.total_minutes,sheet.contractor_pence,0,sheet.unit,sheet.day_minutes)[1]
+    vat=pence(Decimal(net)*Decimal('0.20')) if vat_registered else 0
+    key=f'contractor-invoices/{sid}/{uuid4().hex}.pdf'
+    try:
+        storage=r2_client();bucket=private_bucket_name()
+        storage.put_object(Bucket=bucket,Key=key,Body=data,ContentType='application/pdf',ContentDisposition='attachment; filename="contractor-invoice.pdf"',CacheControl='private, no-store')
+    except Exception:raise HTTPException(503,'Private storage is unavailable; your invoice was not submitted')
+    row=ContractorInvoice(timesheet_id=sid,supplier_id=user.id,version=expected_version+1,invoice_number=number,issue_date=issue_date,net_pence=net,vat_pence=vat,vat_number=vat_number if vat_registered else None,key=key)
+    try:
+        session.add(row);session.flush()
+        audit(session,user,'contractor_invoice',row.id,'submitted',{'timesheet_id':sid,'version':row.version})
+        for admin in session.exec(select(User).where(User.role=='admin',User.is_active==True)).all():
+            enqueue(session,f'contractor-invoice:{row.id}:submitted:{admin.id}',admin.id,'ContractPros contractor invoice awaiting review','A contractor invoice is ready for your review. No bill or payment has been created.','/dashboard/timesheets')
+        session.commit()
+    except Exception:
+        session.rollback()
+        try:storage.delete_object(Bucket=bucket,Key=key)
+        except Exception:pass
+        raise
+    return contractor_view(row)
+
+class ContractorReview(BaseModel):
+    decision: Literal['accepted','returned']
+    reason: str = Field(default='',max_length=2000)
+
+@router.post('/contractor-invoices/{iid}/review')
+def review_contractor_invoice(iid:int,body:ContractorReview,admin:User=Depends(require_admin),session:Session=Depends(get_session)):
+    row=session.exec(select(ContractorInvoice).where(ContractorInvoice.id==iid).with_for_update()).first()
+    if not row:raise HTTPException(404,'Invoice not found')
+    if row.status!='submitted':raise HTTPException(409,'This submission was already reviewed. Reload the page.')
+    if body.decision=='returned' and not body.reason.strip():raise HTTPException(422,'Explain the correction required')
+    row.status=body.decision;row.correction_reason=body.reason.strip() if body.decision=='returned' else None
+    row.reviewed_by=admin.id;row.reviewed_at=datetime.utcnow();session.add(row)
+    audit(session,admin,'contractor_invoice',iid,body.decision,{'reason':row.correction_reason})
+    enqueue(session,f'contractor-invoice:{iid}:{row.status}',row.supplier_id,'ContractPros contractor invoice '+('needs correction' if row.status=='returned' else 'reviewed'), 'Open your timesheet to see RMC’s review. This notification does not confirm payment.','/dashboard/timesheets')
+    session.commit();return contractor_view(row)
+
+@router.get('/contractor-invoices/{iid}/pdf')
+def contractor_pdf(iid:int,user:User=Depends(current_user),session:Session=Depends(get_session)):
+    row=session.get(ContractorInvoice,iid)
+    if not row:raise HTTPException(404,'Invoice not found')
+    supplier_sheet(session,user,row.timesheet_id)
+    if user.role!='admin' and row.supplier_id!=user.id:raise HTTPException(404,'Invoice not found')
+    try:
+        obj=r2_client().get_object(Bucket=private_bucket_name(),Key=row.key)
+        try:data=obj['Body'].read(MAX_INVOICE_BYTES+1)
+        finally:obj['Body'].close()
+        if len(data)>MAX_INVOICE_BYTES:raise ValueError('Oversized document')
+    except Exception:raise HTTPException(503,'Document is temporarily unavailable')
+    return Response(data,media_type='application/pdf',headers={'Content-Disposition':'attachment; filename="contractor-invoice.pdf"','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':'sandbox'})
