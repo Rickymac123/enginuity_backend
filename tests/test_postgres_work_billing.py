@@ -33,7 +33,7 @@ def pg_work(monkeypatch):
     engine = create_engine(url, connect_args={'options': f'-csearch_path={schema}'})
     try:
         # Rehearse an additive upgrade from an existing schema, twice.
-        new_tables = {'workbillingsettings', 'bookingrate', 'workaudit', 'worktimesheet', 'workinvoice', 'quickbooksclient', 'quickbooksconnection', 'quickbooksflow', 'contractorinvoice', 'quickbookscustomersync'}
+        new_tables = {'workbillingsettings', 'bookingrate', 'workaudit', 'worktimesheet', 'workinvoice', 'quickbooksclient', 'quickbooksconnection', 'quickbooksflow', 'contractorinvoice', 'quickbookscustomersync', 'contractorbill'}
         SQLModel.metadata.create_all(engine, tables=[t for t in SQLModel.metadata.sorted_tables if t.name not in new_tables])
         migrate(engine)
         migrate(engine)
@@ -193,3 +193,36 @@ def test_customer_transfer_concurrency_does_not_duplicate(pg_work,monkeypatch,tw
         assert s.get(QuickBooksClient,2).customer_id=='10'
         assert s.get(QuickBooksCustomerSync,2).status=='linked'
         if two_accounts:assert s.get(QuickBooksCustomerSync,3).status=='review' and not s.get(QuickBooksClient,3)
+
+
+def test_supplier_bill_concurrent_workers_create_once(pg_work,monkeypatch):
+    import json
+    from datetime import datetime,timedelta
+    from app import quickbooks_bills as q
+    from models.work_billing import ContractorInvoice,ContractorBill,QuickBooksConnection
+    app,engine=pg_work
+    monkeypatch.setenv('CONTRACTOR_BILLS_ENABLED','true');monkeypatch.setenv('QBO_REALM_ID','test')
+    with TestClient(app) as c:
+        sid=c.post('/work-billing/bookings/1/timesheets',json=submit_body(),headers={'x-test-user':'1'}).json()['id']
+        assert c.post(f'/work-billing/timesheets/{sid}/approve',json={'expected_revision':1},headers={'x-test-user':'2'}).status_code==200
+    with Session(engine) as s:
+        s.add(QuickBooksConnection(id=1,realm_id='test',encrypted_refresh_token='test',encrypted_access_token='test',expires_at=datetime.utcnow()+timedelta(days=1)))
+        inv=ContractorInvoice(timesheet_id=sid,supplier_id=1,version=1,invoice_number='CONCURRENT',issue_date=date(2026,1,12),net_pence=32000,vat_pence=0,key='test',status='accepted');s.add(inv);s.commit();s.refresh(inv)
+        p=q.payload(inv,'10','20','30',date(2026,1,19))
+        s.add(ContractorBill(contractor_invoice_id=inv.id,realm_id='test',vendor_id='10',reference_key=q.reference(inv.invoice_number),net_pence=32000,vat_pence=0,due_date=date(2026,1,19),payload_json=json.dumps(p)));s.commit()
+    class Fake:
+        posts=[];bills=[]
+        def __init__(self,s):pass
+        def token(self):return 'test','test'
+        def request(self,method,path,payload=None,params=None):
+            if method=='POST':
+                assert path=='bill';self.posts.append(payload)
+                b={**payload,'Id':'99','TotalAmt':320,'TxnTaxDetail':{'TotalTax':0}};self.bills.append(b);return {'Bill':b}
+            assert path=='query';return {'QueryResponse':{'Bill':self.bills}}
+    monkeypatch.setattr(q,'QBO',Fake);monkeypatch.setattr(q,'validate_mapping',lambda *args:None)
+    barrier=Barrier(2)
+    def worker(_):
+        with Session(engine) as s:barrier.wait(timeout=10);q.process_bills(s)
+    with ThreadPoolExecutor(max_workers=2) as pool:list(pool.map(worker,range(2)))
+    assert len(Fake.posts)==1
+    with Session(engine) as s:assert s.exec(select(ContractorBill)).one().status=='recorded'

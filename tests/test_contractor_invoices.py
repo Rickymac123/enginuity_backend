@@ -8,6 +8,7 @@ from app.routers import work_billing as w
 @pytest.fixture
 def ready(context,monkeypatch):
  c,s,a,u=context
+ monkeypatch.setenv('CONTRACTOR_BILLS_ENABLED','false')
  monkeypatch.setenv('WORK_INVOICING_ENABLED','false')
  a[0]=u[3];assert rate(c).status_code==200
  a[0]=u[0];sid=c.post('/work-billing/bookings/1/timesheets',json=sheet()).json()['id']

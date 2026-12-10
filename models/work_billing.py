@@ -116,3 +116,20 @@ class QuickBooksCustomerSync(SQLModel, table=True):
     realm_id: Optional[str] = None
     updated_at: datetime = Field(default_factory=datetime.utcnow)
     next_attempt_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class ContractorBill(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint('realm_id','vendor_id','reference_key',name='uq_supplier_bill_reference'),)
+    id: Optional[int] = Field(default=None, primary_key=True)
+    contractor_invoice_id: int = Field(foreign_key='contractorinvoice.id',unique=True)
+    realm_id: str
+    vendor_id: str
+    reference_key: str
+    net_pence: int
+    vat_pence: int
+    due_date: date
+    payload_json: str
+    status: str = 'pending'
+    provider_id: Optional[str] = None
+    last_error: Optional[str] = None
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
