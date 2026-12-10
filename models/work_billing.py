@@ -85,3 +85,22 @@ class QuickBooksFlow(SQLModel, table=True):
     state_hash: str = Field(primary_key=True)
     admin_id: int
     expires_at: datetime
+
+
+class ContractorInvoice(SQLModel, table=True):
+    __table_args__ = (UniqueConstraint('timesheet_id','version',name='uq_contractor_invoice_version'),)
+    id: Optional[int] = Field(default=None, primary_key=True)
+    timesheet_id: int = Field(foreign_key='worktimesheet.id',index=True)
+    supplier_id: int = Field(foreign_key='user.id',index=True)
+    version: int
+    invoice_number: str
+    issue_date: date
+    net_pence: int
+    vat_pence: int
+    vat_number: Optional[str] = None
+    key: str
+    status: str = 'submitted'
+    correction_reason: Optional[str] = None
+    reviewed_by: Optional[int] = None
+    reviewed_at: Optional[datetime] = None
+    submitted_at: datetime = Field(default_factory=datetime.utcnow)
