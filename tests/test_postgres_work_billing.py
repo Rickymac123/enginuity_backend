@@ -33,7 +33,7 @@ def pg_work(monkeypatch):
     engine = create_engine(url, connect_args={'options': f'-csearch_path={schema}'})
     try:
         # Rehearse an additive upgrade from an existing schema, twice.
-        new_tables = {'workbillingsettings', 'bookingrate', 'workaudit', 'worktimesheet', 'workinvoice', 'quickbooksclient', 'quickbooksconnection', 'quickbooksflow'}
+        new_tables = {'workbillingsettings', 'bookingrate', 'workaudit', 'worktimesheet', 'workinvoice', 'quickbooksclient', 'quickbooksconnection', 'quickbooksflow', 'contractorinvoice'}
         SQLModel.metadata.create_all(engine, tables=[t for t in SQLModel.metadata.sorted_tables if t.name not in new_tables])
         migrate(engine)
         migrate(engine)
@@ -131,3 +131,26 @@ def test_disconnect_waits_for_inflight_oauth_callback(pg_work,monkeypatch):
         assert second.result(timeout=10)['connected'] is False
     with Session(engine) as s:assert s.get(QuickBooksConnection,1) is None
     assert len(calls)==2 and calls[-1].endswith('/revoke')
+
+
+def test_duplicate_contractor_invoice_upload_is_serialised(pg_work,monkeypatch):
+    from app.routers import work_billing as w
+    from models.work_billing import ContractorInvoice
+    app,engine=pg_work
+    class Storage:
+        def put_object(self,**kwargs):pass
+        def delete_object(self,**kwargs):pass
+    monkeypatch.setattr(w,'r2_client',Storage)
+    monkeypatch.setattr(w,'private_bucket_name',lambda:'test-private')
+    with TestClient(app) as c:
+        sid=c.post('/work-billing/bookings/1/timesheets',json=submit_body(),headers={'x-test-user':'1'}).json()['id']
+        assert c.post(f'/work-billing/timesheets/{sid}/approve',json={'expected_revision':1},headers={'x-test-user':'2'}).status_code==200
+    barrier=Barrier(2)
+    def send(_):
+        with TestClient(app) as c:
+            barrier.wait(timeout=10)
+            return c.post(f'/work-billing/timesheets/{sid}/contractor-invoices',headers={'x-test-user':'1'},data={'invoice_number':'RACE-001','issue_date':'2026-01-12'},files={'file':('invoice.pdf',b'%PDF-1.7\n%%EOF','application/pdf')}).status_code
+    with ThreadPoolExecutor(max_workers=2) as pool:assert sorted(pool.map(send,range(2)))==[200,409]
+    with Session(engine) as s:
+        assert len(s.exec(select(ContractorInvoice)).all())==1
+        assert not s.exec(select(WorkInvoice)).all()
