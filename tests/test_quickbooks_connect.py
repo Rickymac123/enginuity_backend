@@ -49,3 +49,40 @@ def test_oauth_tokens_encrypted_and_state_single_use(context,monkeypatch):
     assert q.cipher().decrypt(row.encrypted_refresh_token.encode()).decode()=='synthetic-refresh'
     assert c.get('/work-billing/quickbooks/callback',params=params).status_code==400
     assert len(calls)==1
+
+
+def test_disconnect_admin_revoke_and_clear_pending_authorisations(context,monkeypatch):
+    from sqlmodel import select
+    from models.work_billing import WorkAudit
+    c,s,a,u=setup(context,monkeypatch)
+    monkeypatch.setenv('WORK_INVOICING_ENABLED','false')
+    s.add(QuickBooksConnection(realm_id='test-realm',encrypted_access_token=q.cipher().encrypt(b'access').decode(),encrypted_refresh_token=q.cipher().encrypt(b'refresh').decode(),expires_at=datetime.utcnow()+timedelta(hours=1)))
+    s.add(QuickBooksFlow(state_hash='pending',admin_id=u[3].id,expires_at=datetime.utcnow()+timedelta(minutes=5)));s.commit()
+    calls=[]
+    class Response: status_code=200
+    def revoke(url,**kwargs):
+        calls.append(url);assert kwargs['json']=={'token':'refresh'};return Response()
+    monkeypatch.setattr(q.httpx,'post',revoke)
+    assert c.post('/work-billing/quickbooks/disconnect').status_code==403
+    assert not calls
+    a[0]=u[3]
+    monkeypatch.setenv('WORK_INVOICING_ENABLED','true')
+    assert c.post('/work-billing/quickbooks/disconnect').status_code==409
+    assert not calls
+    monkeypatch.setenv('WORK_INVOICING_ENABLED','false')
+    assert c.post('/work-billing/quickbooks/disconnect').json()=={'connected':False,'issuing_enabled':False}
+    assert not s.get(QuickBooksConnection,1) and not s.get(QuickBooksFlow,'pending')
+    assert s.exec(select(WorkAudit).where(WorkAudit.action=='disconnected')).first()
+    assert c.post('/work-billing/quickbooks/disconnect').status_code==200
+    assert len(calls)==1
+
+
+def test_disconnect_provider_failure_retains_retry_credentials(context,monkeypatch):
+    c,s,a,u=setup(context,monkeypatch);a[0]=u[3]
+    monkeypatch.setenv('WORK_INVOICING_ENABLED','false')
+    s.add(QuickBooksConnection(realm_id='test-realm',encrypted_access_token=q.cipher().encrypt(b'access').decode(),encrypted_refresh_token=q.cipher().encrypt(b'refresh').decode(),expires_at=datetime.utcnow()+timedelta(hours=1)));s.commit()
+    def fail(*args,**kwargs):raise TimeoutError('sensitive provider error')
+    monkeypatch.setattr(q.httpx,'post',fail)
+    r=c.post('/work-billing/quickbooks/disconnect')
+    assert r.status_code==502 and 'sensitive' not in r.text
+    assert s.get(QuickBooksConnection,1)
