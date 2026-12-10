@@ -10,7 +10,7 @@ from auth.deps import current_user, require_admin
 from auth.models import User
 from models.booking import Booking
 from models.talent import Talent
-from models.work_billing import WorkBillingSettings, BookingRate, WorkTimesheet, WorkInvoice, QuickBooksClient, QuickBooksConnection, ContractorInvoice, QuickBooksCustomerSync
+from models.work_billing import WorkBillingSettings, BookingRate, WorkTimesheet, WorkInvoice, QuickBooksClient, QuickBooksConnection, ContractorInvoice, QuickBooksCustomerSync, ContractorBill
 from app.work_billing import authorised_booking, owner, charge, pence, audit, validate_entries, LONDON
 from app.notifications import enqueue
 
@@ -40,6 +40,39 @@ class Mapping(Revision):
 def contractor_view(row):
     return {k:getattr(row,k) for k in ('id','version','invoice_number','issue_date','net_pence','vat_pence','vat_number','status','correction_reason','submitted_at','reviewed_at')}
 
+def contractor_with_bill(session,row,admin=False):
+    result=contractor_view(row)
+    bill=session.exec(select(ContractorBill).where(ContractorBill.contractor_invoice_id==row.id)).first()
+    if bill:
+        result['bill']={k:getattr(bill,k) for k in ('id','status','due_date')}
+        if admin:result['bill'].update(provider_id=bill.provider_id,last_error=bill.last_error)
+    return result
+
+@router.get('/supplier-accounting-options')
+def supplier_options(admin:User=Depends(require_admin),session:Session=Depends(get_session)):
+    from app.quickbooks_bills import listing, QBO
+    try:
+        api=QBO(session);api.token();session.commit()
+        vendors=listing(api,'Vendor','WHERE Active = true')
+        accounts=listing(api,'Account','WHERE Active = true')
+        taxes=listing(api,'TaxCode','WHERE Active = true')
+        session.commit()
+        return {'vendors':[{'id':v['Id'],'name':v.get('DisplayName',''),'email':v.get('PrimaryEmailAddr',{}).get('Address','')} for v in vendors if v.get('CurrencyRef',{}).get('value','GBP')=='GBP'],
+                'accounts':[{'id':v['Id'],'name':v.get('FullyQualifiedName',v.get('Name',''))} for v in accounts if v.get('AccountType') in ('Expense','Cost of Goods Sold')],
+                'taxes':[{'id':v['Id'],'name':v.get('Name','')} for v in taxes if v.get('PurchaseTaxRateList',{}).get('TaxRateDetail')]}
+    except Exception:
+        raise HTTPException(503,'QuickBooks supplier choices could not be loaded. Reconnect or retry before approval.')
+
+@router.post('/contractor-bills/{bid}/reconcile')
+def reconcile_supplier_bill(bid:int,admin:User=Depends(require_admin),session:Session=Depends(get_session)):
+    from app.quickbooks_bills import process_bills
+    row=session.get(ContractorBill,bid)
+    if not row:raise HTTPException(404,'Bill task not found')
+    # Read-only provider reconciliation; never issues a new bill or payment.
+    process_bills(session,only_id=bid,reconcile=True)
+    audit(session,admin,'contractor_bill',bid,'reconciled',{})
+    session.commit();return {'saved':True}
+
 def view(session,user,sheet):
     booking=session.get(Booking,sheet.booking_id);role=owner(user,booking,session.get(Talent,booking.talent_id))
     data={k:getattr(sheet,k) for k in ('id','booking_id','week_start','status','revision','total_minutes','correction_reason','approved_at','unit')}
@@ -53,7 +86,7 @@ def view(session,user,sheet):
         if role=='admin':data['invoice']['last_error']=inv.last_error
     if role in ('admin','supplier'):
         data['contractor_net_pence']=charge(sheet.total_minutes,sheet.contractor_pence,0,sheet.unit,sheet.day_minutes)[1]
-        data['contractor_invoices']=[contractor_view(r) for r in session.exec(select(ContractorInvoice).where(ContractorInvoice.timesheet_id==sheet.id).order_by(ContractorInvoice.version.desc())).all()]
+        data['contractor_invoices']=[contractor_with_bill(session,r,role=='admin') for r in session.exec(select(ContractorInvoice).where(ContractorInvoice.timesheet_id==sheet.id).order_by(ContractorInvoice.version.desc())).all()]
     return data
 
 @router.get('')
@@ -277,7 +310,7 @@ def submit_contractor_invoice(sid:int,invoice_number:str=Form(...),issue_date:da
         session.add(row);session.flush()
         audit(session,user,'contractor_invoice',row.id,'submitted',{'timesheet_id':sid,'version':row.version})
         for admin in session.exec(select(User).where(User.role=='admin',User.is_active==True)).all():
-            enqueue(session,f'contractor-invoice:{row.id}:submitted:{admin.id}',admin.id,'ContractPros contractor invoice awaiting review','A contractor invoice is ready for your review. No bill or payment has been created.','/dashboard/timesheets')
+            enqueue(session,f'contractor-invoice:{row.id}:submitted:{admin.id}',admin.id,'ContractPros contractor invoice awaiting review','A contractor invoice is ready for your review. Approval can create a QuickBooks supplier bill; payment remains manual.','/dashboard/timesheets')
         session.commit()
     except Exception:
         session.rollback()
@@ -289,18 +322,49 @@ def submit_contractor_invoice(sid:int,invoice_number:str=Form(...),issue_date:da
 class ContractorReview(BaseModel):
     decision: Literal['accepted','returned']
     reason: str = Field(default='',max_length=2000)
+    vendor_id: str | None = Field(default=None,pattern=r'^\d+$')
+    account_id: str | None = Field(default=None,pattern=r'^\d+$')
+    tax_code_id: str | None = Field(default=None,pattern=r'^\d+$')
+    due_date: date | None = None
+    invoice_checked: bool = False
 
 @router.post('/contractor-invoices/{iid}/review')
 def review_contractor_invoice(iid:int,body:ContractorReview,admin:User=Depends(require_admin),session:Session=Depends(get_session)):
+    from app.quickbooks_bills import enabled, QBO
+    if body.decision=='accepted' and enabled():
+        try:
+            QBO(session).token();session.commit()  # Persist refreshed credentials before validation can fail.
+        except Exception:raise HTTPException(503,'Reconnect QuickBooks before approving a supplier bill.')
     row=session.exec(select(ContractorInvoice).where(ContractorInvoice.id==iid).with_for_update()).first()
     if not row:raise HTTPException(404,'Invoice not found')
     if row.status!='submitted':raise HTTPException(409,'This submission was already reviewed. Reload the page.')
     if body.decision=='returned' and not body.reason.strip():raise HTTPException(422,'Explain the correction required')
+    from app.quickbooks_bills import enabled, QBO, validate_mapping, payload, reference
+    if body.decision=='accepted' and enabled():
+        if not all((body.vendor_id,body.account_id,body.tax_code_id,body.due_date,body.invoice_checked)):
+            raise HTTPException(422,'Check the PDF, supplier identity, totals and VAT, and select the supplier, cost account, purchase VAT and due date.')
+        if len(row.invoice_number)>21:raise HTTPException(422,'QuickBooks bill references allow 21 characters. Return the invoice for correction; do not truncate its reference.')
+        if body.due_date<row.issue_date:raise HTTPException(422,'Due date cannot precede the invoice date.')
+        api=QBO(session)
+        try:
+            vendor=validate_mapping(api,row,body.vendor_id,body.account_id,body.tax_code_id)
+        except ValueError as exc:raise HTTPException(422,str(exc))
+        except Exception:raise HTTPException(503,'Could not validate QuickBooks supplier accounting. No approval was recorded.')
+        realm=os.getenv('QBO_REALM_ID')
+        if not realm:raise HTTPException(503,'QuickBooks company is not configured')
+        duplicate=session.exec(select(ContractorBill).where(ContractorBill.realm_id==realm,ContractorBill.vendor_id==body.vendor_id,ContractorBill.reference_key==reference(row.invoice_number))).first()
+        if duplicate:raise HTTPException(409,'This supplier invoice reference is already linked to a bill task. Review it instead of approving another copy.')
+        session.add(ContractorBill(contractor_invoice_id=row.id,realm_id=realm,vendor_id=body.vendor_id,reference_key=reference(row.invoice_number),net_pence=row.net_pence,vat_pence=row.vat_pence,due_date=body.due_date,payload_json=json.dumps(payload(row,body.vendor_id,body.account_id,body.tax_code_id,body.due_date))))
+        audit(session,admin,'contractor_invoice',row.id,'bill_authorised',{'vendor_id':body.vendor_id,'vendor_name':vendor.get('DisplayName'),'account_id':body.account_id,'tax_code_id':body.tax_code_id,'due_date':body.due_date,'invoice_checked':True})
     row.status=body.decision;row.correction_reason=body.reason.strip() if body.decision=='returned' else None
     row.reviewed_by=admin.id;row.reviewed_at=datetime.utcnow();session.add(row)
     audit(session,admin,'contractor_invoice',iid,body.decision,{'reason':row.correction_reason})
     enqueue(session,f'contractor-invoice:{iid}:{row.status}',row.supplier_id,'ContractPros contractor invoice '+('needs correction' if row.status=='returned' else 'reviewed'), 'Open your timesheet to see RMC’s review. This notification does not confirm payment.','/dashboard/timesheets')
-    session.commit();return contractor_view(row)
+    session.commit()
+    from app.quickbooks_bills import process_bills
+    bill=session.exec(select(ContractorBill).where(ContractorBill.contractor_invoice_id==row.id)).first()
+    if bill:process_bills(session,only_id=bill.id)
+    return contractor_with_bill(session,row,True)
 
 @router.get('/contractor-invoices/{iid}/pdf')
 def contractor_pdf(iid:int,user:User=Depends(current_user),session:Session=Depends(get_session)):
