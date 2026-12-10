@@ -70,8 +70,41 @@ def verify_invoice(inv,row):
         raise RuntimeError('QuickBooks invoice differs from approved charges; admin reconciliation required')
     return inv
 
+def alert_invoice_admins(session, event, message):
+    from auth.models import User
+    from app.notifications import enqueue
+    # Stable recipient locks make alert deduplication safe across worker runs.
+    admins=session.exec(select(User).where(User.role=='admin',User.is_active==True,User.is_verified==True).order_by(User.id).with_for_update()).all()
+    for admin in admins:
+        enqueue(session,f'work-invoice-alert:{event}:{admin.id}',admin.id,
+                'ContractPros invoice processing needs attention',message,
+                '/dashboard/timesheets')
+    session.commit()
+
+
+def preserve_payment_instructions(api, row):
+    payload=json.loads(row.payload_json)
+    preferences=api.request('GET','preferences').get('Preferences',{})
+    instructions=preferences.get('SalesFormsPrefs',{}).get('DefaultCustomerMessage','').strip()
+    if not instructions:
+        raise RuntimeError('QuickBooks default invoice payment instructions are required before issuing')
+    memo=payload.get('CustomerMemo',{}).get('value','').strip()
+    combined='\n\n'.join(x for x in (memo,instructions) if x)
+    if len(combined)>1000:
+        raise RuntimeError('Invoice memo plus payment instructions must fit within 1000 characters')
+    payload['CustomerMemo']={'value':combined}
+    row.payload_json=json.dumps(payload)
+
+
 def process_pending(session,only_timesheet=None):
-    if not configured(session):return
+    if os.getenv('WORK_INVOICING_ENABLED')!='true':return
+    today=datetime.utcnow().date().isoformat()
+    if not configured(session):
+        alert_invoice_admins(session,'configuration:'+today,'Automatic invoicing is enabled but its connection or delivery configuration is incomplete. Review settings; no invoice was issued by this attempt.')
+        return
+    stalled=session.exec(select(WorkInvoice).where(WorkInvoice.status.in_(['creating','sending','sending_microsoft','reconciliation_required']),WorkInvoice.next_attempt_at<=datetime.utcnow()-timedelta(minutes=15))).all()
+    for item in stalled:
+        alert_invoice_admins(session,f'held:{item.id}:{today}',f'Invoice task {item.id} needs manual reconciliation. Check QuickBooks and Microsoft delivery history before any resend. No automatic duplicate will be issued.')
     if os.getenv('WORK_INVOICE_DELIVERY', 'quickbooks') not in ('quickbooks', 'microsoft_graph'):
         return  # Unknown delivery configuration must never fall back to a send.
     # Rotate credentials in their own committed transaction, never commit an invoice lock here.
@@ -79,6 +112,7 @@ def process_pending(session,only_timesheet=None):
         QBO(session).token();session.commit()
     except Exception:
         session.rollback()
+        alert_invoice_admins(session,'authentication:'+today,'QuickBooks authentication failed. Reconnect the configured RMC company; pending work remains held and no invoice was issued by this attempt.')
         return
     query=select(WorkInvoice).where(WorkInvoice.status.in_(['pending','created']),WorkInvoice.next_attempt_at<=datetime.utcnow()).order_by(WorkInvoice.id).limit(1).with_for_update(skip_locked=True)
     if only_timesheet is not None:query=query.where(WorkInvoice.timesheet_id==only_timesheet)
@@ -92,6 +126,7 @@ def process_pending(session,only_timesheet=None):
                 if len(found)>1:raise RuntimeError('Duplicate invoice numbers found; manual reconciliation required')
                 if found:inv=found[0]
                 else:
+                    preserve_payment_instructions(api,row)
                     row.status='creating';session.add(row);session.commit()
                     row=session.exec(select(WorkInvoice).where(WorkInvoice.id==row.id).with_for_update()).one()
                     inv=api.request('POST','invoice',json.loads(row.payload_json),{'requestid':f'cp-timesheet-{row.timesheet_id}'}).get('Invoice',{})
@@ -126,5 +161,12 @@ def process_pending(session,only_timesheet=None):
             row.status='sent';row.sent_at=datetime.utcnow();row.last_error=None;row.balance_pence=pence(Decimal(str(inv.get('Balance',0)))*100)
         except Exception as exc:
             # Provider exceptions are sanitised, never expose token-bearing request payloads.
-            row.status='reconciliation_required';row.last_error='Invoice processing needs administrator reconciliation. No automatic duplicate will be issued.'
+            if row.status=='pending' and not row.provider_id:
+                # Only read-only preparation failed: retrying cannot duplicate a create/send.
+                row.next_attempt_at=datetime.utcnow()+timedelta(minutes=min(60,2**min(row.attempts+1,6)))
+                row.last_error='Invoice preparation failed before issuing. Check QuickBooks payment instructions and connectivity; a safe retry is scheduled.'
+            else:
+                row.status='reconciliation_required';row.last_error='Invoice processing needs administrator reconciliation. No automatic duplicate will be issued.'
         row.attempts+=1;session.add(row);session.commit()
+        if row.last_error:
+            alert_invoice_admins(session,f'held:{row.id}:{today}',f'Invoice task {row.id}: {row.last_error} Check the timesheets page and provider history before any manual action.')
