@@ -32,6 +32,9 @@ from app.routers.social_auth import router as social_auth_router
 from app.routers.billing import router as billing_router
 
 app = FastAPI(title="ContractPros API")
+from app.response_privacy import BillingResponsePrivacy, install_access_log_redaction
+install_access_log_redaction()
+app.add_middleware(BillingResponsePrivacy)
 app.include_router(billing_router)
 from app.routers.client_terms import router as client_terms_router
 app.include_router(client_terms_router)
