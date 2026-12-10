@@ -299,6 +299,8 @@ def send_review_reminders(
     from app.quickbooks_customers import process_customer_sync
     from app.quickbooks_bills import process_bills
     process_bills(session)
+    from app.quickbooks_attachments import process_attachments
+    process_attachments(session)
     process_customer_sync(session)
     process_pending(session)
     notifications = deliver_pending(session)
