@@ -95,7 +95,7 @@ def test_qbo_create_send_and_duplicate_worker(context,monkeypatch):
     payload={'DocNumber':'CP-TS-1','CustomerRef':{'value':'10'},'BillEmail':{'Address':'test@example.test'}}
     row=WorkInvoice(timesheet_id=1,company_id=2,issue_date=date(2026,1,12),due_date=date(2026,1,19),net_pence=38400,vat_pence=7680,payload_json=json.dumps(payload));s.add(row);s.commit()
     calls=[]
-    invoice={'Id':'91','DocNumber':'CP-TS-1','CustomerRef':{'value':'10'},'CurrencyRef':{'value':'GBP'},'TotalAmt':460.8,'DueDate':'2026-01-19','Balance':460.8,'EmailStatus':'NotSet'}
+    invoice={'Id':'91','DocNumber':'CP-TS-1','CustomerRef':{'value':'10'},'CurrencyRef':{'value':'GBP'},'TotalAmt':460.8,'TxnTaxDetail':{'TotalTax':76.8},'TxnDate':'2026-01-12','DueDate':'2026-01-19','Balance':460.8,'EmailStatus':'NotSet'}
     class Fake:
         def __init__(self,session):pass
         def token(self):return 'realm','token'
@@ -169,3 +169,70 @@ def test_approval_with_issuing_off_never_queues_or_calls_provider(context,monkey
     assert c.post(f'/work-billing/timesheets/{sid}/approve',json={'expected_revision':1}).status_code==200
     assert not s.exec(select(WorkInvoice)).all()
     assert s.exec(select(WorkAudit).where(WorkAudit.action=='invoice_held')).first()
+
+
+@pytest.mark.parametrize("changes", [
+    {"TxnTaxDetail": {"TotalTax": 0}},
+    {"TxnTaxDetail": {}},
+    {"TxnDate": "2026-01-11"},
+])
+def test_invoice_reconciliation_rejects_wrong_tax_or_issue_date(changes):
+    from app.quickbooks_work import verify_invoice
+    row = WorkInvoice(timesheet_id=1, company_id=2, issue_date=date(2026,1,12), due_date=date(2026,1,19), net_pence=38400, vat_pence=7680, payload_json=json.dumps({"DocNumber":"CP-TS-1","CustomerRef":{"value":"10"}}))
+    inv = {"DocNumber":"CP-TS-1","CustomerRef":{"value":"10"},"CurrencyRef":{"value":"GBP"},"TotalAmt":460.8,"TxnTaxDetail":{"TotalTax":76.8},"TxnDate":"2026-01-12","DueDate":"2026-01-19"}
+    assert verify_invoice(inv,row) is inv
+    inv.update(changes)
+    with pytest.raises(RuntimeError,match="differs from approved charges"):
+        verify_invoice(inv,row)
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_microsoft_pdf_submission_no_duplicate(context, monkeypatch, failure):
+    from app import quickbooks_work as q
+    c,s,a,u=context
+    monkeypatch.setattr(q,'configured',lambda s:True)
+    monkeypatch.setenv('WORK_INVOICE_DELIVERY','microsoft_graph')
+    row=WorkInvoice(timesheet_id=1,company_id=2,provider_id='91',status='created',issue_date=date(2026,1,12),due_date=date(2026,1,19),net_pence=38400,vat_pence=7680,payload_json=json.dumps({'DocNumber':'CP-TS-1','CustomerRef':{'value':'10'},'BillEmail':{'Address':'test@example.test'}}))
+    s.add(row);s.commit();sends=[]
+    inv={'Id':'91','DocNumber':'CP-TS-1','CustomerRef':{'value':'10'},'CurrencyRef':{'value':'GBP'},'TotalAmt':460.8,'TxnTaxDetail':{'TotalTax':76.8},'TxnDate':'2026-01-12','DueDate':'2026-01-19','Balance':460.8,'EmailStatus':'NotSet'}
+    class Fake:
+        def __init__(self,session):pass
+        def token(self):return 'realm','token'
+        def request(self,method,path,**kwargs):
+            assert method=='GET' and not path.endswith('/send')
+            return {'Invoice':inv}
+        def invoice_pdf(self,i):assert i=='91';return b'%PDF-test'
+    def send(r,pdf):
+        assert r.status=='sending_microsoft'
+        sends.append(pdf)
+        if failure:raise TimeoutError('ambiguous response')
+    monkeypatch.setattr(q,'QBO',Fake);monkeypatch.setattr(q,'send_invoice_pdf',send)
+    q.process_pending(s);q.process_pending(s);s.refresh(row)
+    assert sends==[b'%PDF-test']
+    assert row.status==('reconciliation_required' if failure else 'email_submitted')
+
+@pytest.mark.parametrize('content',[b'<html>Error</html>',b'%PDF-'+b'x'*2_000_000])
+def test_rejects_invalid_or_oversized_pdf(monkeypatch,content):
+    from app.quickbooks_work import QBO
+    import httpx
+    monkeypatch.setattr(QBO,'token',lambda self:('test','token'))
+    monkeypatch.setattr(httpx,'get',lambda *a,**k:httpx.Response(200,content=content))
+    with pytest.raises(RuntimeError,match='valid invoice PDF'):QBO(None).invoice_pdf('91')
+
+def test_sandbox_invoice_mail_contains_pdf_and_no_payment_warning(monkeypatch):
+    from app import quickbooks_work as q
+    monkeypatch.setenv('QBO_ENVIRONMENT','sandbox');monkeypatch.setenv('MAIL_PROVIDER','microsoft_graph')
+    calls=[];monkeypatch.setattr(q,'send_email',lambda *a,**k:calls.append((a,k)))
+    row=WorkInvoice(timesheet_id=2,company_id=2,issue_date=date(2026,1,12),due_date=date(2026,1,19),net_pence=38400,vat_pence=7680,payload_json=json.dumps({'BillEmail':{'Address':'test@example.test'}}))
+    q.send_invoice_pdf(row,b'%PDF-test')
+    args,kwargs=calls[0]
+    assert args[0]=='test@example.test' and 'DO NOT PAY' in args[1]
+    assert '£460.80' in args[2] and '19 January 2026' in args[2]
+    assert kwargs['attachments']==[('CP-TS-2.pdf',b'%PDF-test')]
+
+@pytest.mark.parametrize('mode',['invalid','microsoft_graph'])
+def test_invalid_delivery_configuration_blocks_issuing(context,monkeypatch,mode):
+    from app import quickbooks_work as q
+    monkeypatch.setenv('WORK_INVOICE_DELIVERY',mode)
+    monkeypatch.setenv('WORK_INVOICING_ENABLED','true')
+    monkeypatch.setenv('MAIL_PROVIDER','smtp')
+    assert q.configured(context[1]) is False

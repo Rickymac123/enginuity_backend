@@ -191,7 +191,11 @@ def reconcile_invoice(iid:int,admin:User=Depends(require_admin),session:Session=
     try:inv=verify_invoice(found[0],row)
     except RuntimeError:raise HTTPException(409,'Invoice differs from approved charges. Reconcile it in QuickBooks first.')
     row.provider_id=inv['Id'];row.invoice_number=inv['DocNumber'];row.balance_pence=pence(Decimal(str(inv.get('Balance',0)))*100)
-    if inv.get('EmailStatus')=='EmailSent':row.status='sent';row.sent_at=row.sent_at or datetime.utcnow();row.last_error=None
+    if row.status == 'email_submitted':
+        pass  # Microsoft acceptance is independent of QuickBooks EmailStatus.
+    elif row.status == 'sending_microsoft' or (os.getenv('WORK_INVOICE_DELIVERY') == 'microsoft_graph' and row.status == 'reconciliation_required'):
+        raise HTTPException(409, 'Check Microsoft Sent Items and delivery trace before any manual resend. No automatic retry has been scheduled.')
+    elif inv.get('EmailStatus')=='EmailSent':row.status='sent';row.sent_at=row.sent_at or datetime.utcnow();row.last_error=None
     elif row.status in ('sending','reconciliation_required'):
         raise HTTPException(409,'Invoice exists but sending is not confirmed. Check QuickBooks email history and send there if needed, then reconcile again.')
     else:row.status='created'

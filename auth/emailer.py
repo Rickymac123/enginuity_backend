@@ -1,4 +1,5 @@
 """Transactional mail: Microsoft Graph app authentication or TLS SMTP."""
+import base64
 import os
 import ssl
 import smtplib
@@ -8,7 +9,10 @@ import httpx
 from auth.email_templates import brand_email, plain_text
 
 
-def send_email(to_email: str, subject: str, html: str) -> None:
+def send_email(to_email: str, subject: str, html: str, *, attachments: list[tuple[str, bytes]] | None = None) -> None:
+    attachments = attachments or []
+    if sum(len(data) for _, data in attachments) > 2_000_000:
+        raise ValueError("Email attachments exceed the safe size limit")
     html = brand_email(subject, html)
     provider = os.getenv("MAIL_PROVIDER", "smtp")
     sender = os.getenv("MAIL_FROM") or os.getenv("SMTP_USER")
@@ -31,6 +35,7 @@ def send_email(to_email: str, subject: str, html: str) -> None:
                 headers={"Authorization": f"Bearer {token.json()['access_token']}"}, json={"message": {
                     "subject": subject, "body": {"contentType": "HTML", "content": html},
                     "toRecipients": [{"emailAddress": {"address": to_email}}],
+                    "attachments": [{"@odata.type": "#microsoft.graph.fileAttachment", "name": name, "contentType": "application/pdf", "contentBytes": base64.b64encode(data).decode("ascii")} for name, data in attachments],
                 }})
             if response.status_code != 202:
                 raise RuntimeError(f"Microsoft mail submission failed ({response.status_code})")
@@ -44,6 +49,8 @@ def send_email(to_email: str, subject: str, html: str) -> None:
     msg["From"], msg["To"], msg["Subject"] = sender, to_email, subject
     msg.set_content(plain_text(html))
     msg.add_alternative(html, subtype="html")
+    for name, data in attachments:
+        msg.add_attachment(data, maintype="application", subtype="pdf", filename=name)
     port = int(os.getenv("SMTP_PORT", "587"))
     transport = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
     with transport(host, port, timeout=10) as server:
