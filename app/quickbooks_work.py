@@ -54,6 +54,8 @@ class QBO:
 def send_invoice_pdf(row, pdf):
     if os.getenv('MAIL_PROVIDER') != 'microsoft_graph':
         raise RuntimeError('Invoice PDF delivery requires Microsoft Graph')
+    from app.invoice_branding import brand_invoice_pdf
+    pdf = brand_invoice_pdf(pdf)
     test = os.getenv('QBO_ENVIRONMENT') == 'sandbox'
     number = f'CP-TS-{row.timesheet_id}'
     subject = ('TEST — DO NOT PAY — ' if test else '') + f'ContractPros invoice {number}'

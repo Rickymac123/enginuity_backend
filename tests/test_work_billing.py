@@ -226,11 +226,18 @@ def test_sandbox_invoice_mail_contains_pdf_and_no_payment_warning(monkeypatch):
     monkeypatch.setenv('QBO_ENVIRONMENT','sandbox');monkeypatch.setenv('MAIL_PROVIDER','microsoft_graph')
     calls=[];monkeypatch.setattr(q,'send_email',lambda *a,**k:calls.append((a,k)))
     row=WorkInvoice(timesheet_id=2,company_id=2,issue_date=date(2026,1,12),due_date=date(2026,1,19),net_pence=38400,vat_pence=7680,payload_json=json.dumps({'BillEmail':{'Address':'test@example.test'}}))
-    q.send_invoice_pdf(row,b'%PDF-test')
+    from io import BytesIO
+    from reportlab.pdfgen import canvas
+    from pypdf import PdfReader
+    buf=BytesIO(); doc=canvas.Canvas(buf); doc.drawString(30,700,'Original invoice GBP460.80'); doc.save()
+    q.send_invoice_pdf(row,buf.getvalue())
     args,kwargs=calls[0]
     assert args[0]=='test@example.test' and 'DO NOT PAY' in args[1]
     assert '£460.80' in args[2] and '19 January 2026' in args[2]
-    assert kwargs['attachments']==[('CP-TS-2.pdf',b'%PDF-test')]
+    name,pdf=kwargs['attachments'][0]
+    assert name=='CP-TS-2.pdf'
+    text=PdfReader(BytesIO(pdf)).pages[0].extract_text()
+    assert 'ContractPros' in text and 'Original invoice GBP460.80' in text
 
 @pytest.mark.parametrize('mode',['invalid','microsoft_graph'])
 def test_invalid_delivery_configuration_blocks_issuing(context,monkeypatch,mode):
