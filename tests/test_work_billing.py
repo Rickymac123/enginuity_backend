@@ -55,7 +55,7 @@ def test_rates_roles_submission_correction_and_approval(context,monkeypatch):
     monkeypatch.setenv('WORK_INVOICING_ENABLED','true')
     a[0]=u[1];assert c.post(f'/work-billing/timesheets/{sid}/approve',json={'expected_revision':3}).status_code==409
     import app.quickbooks_work as q
-    monkeypatch.setattr(q,'configured',lambda s:True);monkeypatch.setattr(q,'process_pending',lambda *a,**k:None)
+    monkeypatch.setenv('WORK_INVOICING_ENABLED','true');monkeypatch.setattr(q,'configured',lambda s:True);monkeypatch.setattr(q,'process_pending',lambda *a,**k:None)
     monkeypatch.setenv('QBO_SERVICE_ITEM_ID','1');monkeypatch.setenv('QBO_SALES_TAX_CODE_ID','2')
     s.add(QuickBooksClient(company_id=2,customer_id='10',invoice_email='client@example.test'));s.commit()
     r=c.post(f'/work-billing/timesheets/{sid}/approve',json={'expected_revision':3});assert r.status_code==200,r.text
@@ -91,7 +91,7 @@ def test_local_uk_times_are_normalised(context):
 def test_qbo_create_send_and_duplicate_worker(context,monkeypatch):
     from app import quickbooks_work as q
     c,s,a,u=context
-    monkeypatch.setattr(q,'configured',lambda s:True)
+    monkeypatch.setenv('WORK_INVOICING_ENABLED','true');monkeypatch.setattr(q,'configured',lambda s:True)
     payload={'DocNumber':'CP-TS-1','CustomerRef':{'value':'10'},'BillEmail':{'Address':'test@example.test'}}
     row=WorkInvoice(timesheet_id=1,company_id=2,issue_date=date(2026,1,12),due_date=date(2026,1,19),net_pence=38400,vat_pence=7680,payload_json=json.dumps(payload));s.add(row);s.commit()
     calls=[]
@@ -101,6 +101,7 @@ def test_qbo_create_send_and_duplicate_worker(context,monkeypatch):
         def token(self):return 'realm','token'
         def request(self,method,path,payload=None,params=None):
             calls.append((method,path,params))
+            if path=='preferences':return {'Preferences':{'SalesFormsPrefs':{'DefaultCustomerMessage':'TEST ONLY payment instructions'}}}
             if path=='query':return {'QueryResponse':{}}
             if path.endswith('/send'):invoice['EmailStatus']='EmailSent'
             return {'Invoice':invoice.copy()}
@@ -112,12 +113,13 @@ def test_qbo_create_send_and_duplicate_worker(context,monkeypatch):
 
 def test_ambiguous_provider_failure_never_recreates(context,monkeypatch):
     from app import quickbooks_work as q
-    c,s,a,u=context;monkeypatch.setattr(q,'configured',lambda s:True)
+    c,s,a,u=context;monkeypatch.setenv('WORK_INVOICING_ENABLED','true');monkeypatch.setattr(q,'configured',lambda s:True)
     row=WorkInvoice(timesheet_id=1,company_id=2,issue_date=date(2026,1,12),due_date=date(2026,1,19),net_pence=100,vat_pence=20,payload_json=json.dumps({'DocNumber':'CP-TS-1','CustomerRef':{'value':'10'}}));s.add(row);s.commit();writes=[]
     class Fake:
         def __init__(self,session):pass
         def token(self):return 'realm','token'
         def request(self,method,path,payload=None,params=None):
+            if path=='preferences':return {'Preferences':{'SalesFormsPrefs':{'DefaultCustomerMessage':'TEST ONLY payment instructions'}}}
             if path=='query':return {'QueryResponse':{}}
             writes.append(path);raise TimeoutError('provider response lost')
     monkeypatch.setattr(q,'QBO',Fake);q.process_pending(s);q.process_pending(s)
@@ -125,13 +127,14 @@ def test_ambiguous_provider_failure_never_recreates(context,monkeypatch):
 
 def test_wrong_provider_total_is_not_sent(context,monkeypatch):
     from app import quickbooks_work as q
-    c,s,a,u=context;monkeypatch.setattr(q,'configured',lambda s:True)
+    c,s,a,u=context;monkeypatch.setenv('WORK_INVOICING_ENABLED','true');monkeypatch.setattr(q,'configured',lambda s:True)
     row=WorkInvoice(timesheet_id=1,company_id=2,issue_date=date(2026,1,12),due_date=date(2026,1,19),net_pence=100,vat_pence=20,payload_json=json.dumps({'DocNumber':'CP-TS-1','CustomerRef':{'value':'10'}}));s.add(row);s.commit();calls=[]
     class Fake:
         def __init__(self,session):pass
         def token(self):return 'realm','token'
         def request(self,method,path,payload=None,params=None):
             calls.append(path)
+            if path=='preferences':return {'Preferences':{'SalesFormsPrefs':{'DefaultCustomerMessage':'TEST ONLY payment instructions'}}}
             if path=='query':return {'QueryResponse':{}}
             return {'Invoice':{'Id':'91','DocNumber':'CP-TS-1','CustomerRef':{'value':'10'},'CurrencyRef':{'value':'GBP'},'TotalAmt':999,'DueDate':'2026-01-19'}}
     monkeypatch.setattr(q,'QBO',Fake);q.process_pending(s);s.refresh(row)
@@ -189,7 +192,7 @@ def test_invoice_reconciliation_rejects_wrong_tax_or_issue_date(changes):
 def test_microsoft_pdf_submission_no_duplicate(context, monkeypatch, failure):
     from app import quickbooks_work as q
     c,s,a,u=context
-    monkeypatch.setattr(q,'configured',lambda s:True)
+    monkeypatch.setenv('WORK_INVOICING_ENABLED','true');monkeypatch.setattr(q,'configured',lambda s:True)
     monkeypatch.setenv('WORK_INVOICE_DELIVERY','microsoft_graph')
     row=WorkInvoice(timesheet_id=1,company_id=2,provider_id='91',status='created',issue_date=date(2026,1,12),due_date=date(2026,1,19),net_pence=38400,vat_pence=7680,payload_json=json.dumps({'DocNumber':'CP-TS-1','CustomerRef':{'value':'10'},'BillEmail':{'Address':'test@example.test'}}))
     s.add(row);s.commit();sends=[]
