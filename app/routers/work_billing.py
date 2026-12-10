@@ -10,7 +10,7 @@ from auth.deps import current_user, require_admin
 from auth.models import User
 from models.booking import Booking
 from models.talent import Talent
-from models.work_billing import WorkBillingSettings, BookingRate, WorkTimesheet, WorkInvoice, QuickBooksClient, QuickBooksConnection, ContractorInvoice, QuickBooksCustomerSync, ContractorBill
+from models.work_billing import WorkBillingSettings, BookingRate, WorkTimesheet, WorkInvoice, QuickBooksClient, QuickBooksConnection, ContractorInvoice, QuickBooksCustomerSync, ContractorBill, ContractorBillAttachment
 from app.work_billing import authorised_booking, owner, charge, pence, audit, validate_entries, LONDON
 from app.notifications import enqueue
 
@@ -46,6 +46,9 @@ def contractor_with_bill(session,row,admin=False):
     if bill:
         result['bill']={k:getattr(bill,k) for k in ('id','status','due_date')}
         if admin:result['bill'].update(provider_id=bill.provider_id,last_error=bill.last_error)
+        attachment=session.get(ContractorBillAttachment,bill.id)
+        result['bill']['attachment']={'status':attachment.status if attachment else 'pending'}
+        if admin and attachment:result['bill']['attachment'].update(last_error=attachment.last_error,can_retry=not attachment.upload_started and attachment.status=='review')
     return result
 
 @router.get('/supplier-accounting-options')
@@ -62,6 +65,25 @@ def supplier_options(admin:User=Depends(require_admin),session:Session=Depends(g
                 'taxes':[{'id':v['Id'],'name':v.get('Name','')} for v in taxes if v.get('PurchaseTaxRateList',{}).get('TaxRateDetail')]}
     except Exception:
         raise HTTPException(503,'QuickBooks supplier choices could not be loaded. Reconnect or retry before approval.')
+
+@router.post('/contractor-bills/{bid}/attachment-check')
+def check_supplier_attachment(bid:int,admin:User=Depends(require_admin),session:Session=Depends(get_session)):
+    from app.quickbooks_attachments import process_attachments
+    if not session.get(ContractorBill,bid):raise HTTPException(404,'Bill task not found')
+    process_attachments(session,only_bill=bid,reconcile=True)
+    return {'saved':True}
+
+@router.post('/contractor-bills/{bid}/attachment-retry')
+def retry_supplier_attachment(bid:int,admin:User=Depends(require_admin),session:Session=Depends(get_session)):
+    bill=session.exec(select(ContractorBill).where(ContractorBill.id==bid).with_for_update()).first()
+    row=session.get(ContractorBillAttachment,bid)
+    if not bill or not row:raise HTTPException(404,'Attachment task not found')
+    if row.upload_started or row.status!='review':raise HTTPException(409,'An uncertain upload cannot be repeated; check QuickBooks instead.')
+    row.status='pending';row.last_error=None;session.add(row)
+    audit(session,admin,'contractor_bill',bid,'attachment_retry',{});session.commit()
+    from app.quickbooks_attachments import process_attachments
+    process_attachments(session,only_bill=bid)
+    return {'saved':True}
 
 @router.post('/contractor-bills/{bid}/reconcile')
 def reconcile_supplier_bill(bid:int,admin:User=Depends(require_admin),session:Session=Depends(get_session)):
@@ -363,7 +385,10 @@ def review_contractor_invoice(iid:int,body:ContractorReview,admin:User=Depends(r
     session.commit()
     from app.quickbooks_bills import process_bills
     bill=session.exec(select(ContractorBill).where(ContractorBill.contractor_invoice_id==row.id)).first()
-    if bill:process_bills(session,only_id=bill.id)
+    if bill:
+        process_bills(session,only_id=bill.id)
+        from app.quickbooks_attachments import process_attachments
+        process_attachments(session,only_bill=bill.id)
     return contractor_with_bill(session,row,True)
 
 @router.get('/contractor-invoices/{iid}/pdf')

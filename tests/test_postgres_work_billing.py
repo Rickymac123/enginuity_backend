@@ -33,7 +33,7 @@ def pg_work(monkeypatch):
     engine = create_engine(url, connect_args={'options': f'-csearch_path={schema}'})
     try:
         # Rehearse an additive upgrade from an existing schema, twice.
-        new_tables = {'workbillingsettings', 'bookingrate', 'workaudit', 'worktimesheet', 'workinvoice', 'quickbooksclient', 'quickbooksconnection', 'quickbooksflow', 'contractorinvoice', 'quickbookscustomersync', 'contractorbill'}
+        new_tables = {'workbillingsettings', 'bookingrate', 'workaudit', 'worktimesheet', 'workinvoice', 'quickbooksclient', 'quickbooksconnection', 'quickbooksflow', 'contractorinvoice', 'quickbookscustomersync', 'contractorbill', 'contractorbillattachment'}
         SQLModel.metadata.create_all(engine, tables=[t for t in SQLModel.metadata.sorted_tables if t.name not in new_tables])
         migrate(engine)
         migrate(engine)
@@ -226,3 +226,30 @@ def test_supplier_bill_concurrent_workers_create_once(pg_work,monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:list(pool.map(worker,range(2)))
     assert len(Fake.posts)==1
     with Session(engine) as s:assert s.exec(select(ContractorBill)).one().status=='recorded'
+
+
+def test_original_pdf_concurrent_workers_upload_once(pg_work,monkeypatch):
+    import json
+    from app import quickbooks_attachments as qa
+    from models.work_billing import ContractorBill,ContractorBillAttachment
+    test_supplier_bill_concurrent_workers_create_once(pg_work,monkeypatch)
+    app,engine=pg_work
+    with Session(engine) as s:
+        bill=s.exec(select(ContractorBill)).one();p=json.loads(bill.payload_json)
+        remote={**p,'Id':'99','TotalAmt':320,'TxnTaxDetail':{'TotalTax':0}}
+    class Fake:
+        items=[];uploads=[]
+        def __init__(self,s):pass
+        def token(self):return 'test','test'
+        def request(self,method,path,**kw):
+            assert method=='GET'
+            return {'Bill':remote} if path=='bill/99' else {'QueryResponse':{'Attachable':self.items}}
+    def upload(api,row,bill,data):
+        Fake.uploads.append(data);item={**qa.metadata(row,bill),'Id':'attach1','Size':len(data)};Fake.items.append(item);return qa.validate_attachment(item,row,bill)
+    monkeypatch.setattr(qa,'QBO',Fake);monkeypatch.setattr(qa,'original',lambda inv:b'%PDF-original\n%%EOF');monkeypatch.setattr(qa,'upload',upload)
+    barrier=Barrier(2)
+    def worker(_):
+        with Session(engine) as s:barrier.wait(timeout=10);qa.process_attachments(s)
+    with ThreadPoolExecutor(max_workers=2) as pool:list(pool.map(worker,range(2)))
+    assert len(Fake.uploads)==1
+    with Session(engine) as s:assert s.exec(select(ContractorBillAttachment)).one().status=='attached'

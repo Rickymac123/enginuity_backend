@@ -133,3 +133,14 @@ class ContractorBill(SQLModel, table=True):
     provider_id: Optional[str] = None
     last_error: Optional[str] = None
     updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class ContractorBillAttachment(SQLModel, table=True):
+    bill_id: int = Field(primary_key=True,foreign_key='contractorbill.id')
+    status: str = 'pending'
+    sha256: Optional[str] = None
+    size_bytes: Optional[int] = None
+    upload_started: bool = False
+    provider_id: Optional[str] = None
+    last_error: Optional[str] = None
+    updated_at: datetime = Field(default_factory=datetime.utcnow)

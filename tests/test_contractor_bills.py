@@ -11,6 +11,8 @@ from app import quickbooks_bills as q
 @pytest.fixture
 def setup(ready,monkeypatch):
  c,s,a,u,sid,objects=ready
+ from app import quickbooks_attachments as attachments
+ monkeypatch.setattr(attachments,'process_attachments',lambda *args,**kwargs:None)
  monkeypatch.setenv('CONTRACTOR_BILLS_ENABLED','true');monkeypatch.setenv('QBO_REALM_ID','test')
  s.add(QuickBooksConnection(id=1,realm_id='test',encrypted_refresh_token='test',encrypted_access_token='test',expires_at=datetime.utcnow()+timedelta(days=1)));s.commit()
  a[0]=u[0];inv=upload(c,sid).json();a[0]=u[3]
