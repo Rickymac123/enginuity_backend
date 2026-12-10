@@ -10,7 +10,7 @@ from auth.deps import current_user, require_admin
 from auth.models import User
 from models.booking import Booking
 from models.talent import Talent
-from models.work_billing import WorkBillingSettings, BookingRate, WorkTimesheet, WorkInvoice, QuickBooksClient, QuickBooksConnection, ContractorInvoice
+from models.work_billing import WorkBillingSettings, BookingRate, WorkTimesheet, WorkInvoice, QuickBooksClient, QuickBooksConnection, ContractorInvoice, QuickBooksCustomerSync
 from app.work_billing import authorised_booking, owner, charge, pence, audit, validate_entries, LONDON
 from app.notifications import enqueue
 
@@ -77,7 +77,7 @@ def dashboard(user:User=Depends(current_user),session:Session=Depends(get_sessio
     if user.role=='admin':
         result['settings']={'markup_bps':settings.markup_bps if settings else 2000,'revision':settings.revision if settings else 0}
         result['quickbooks']={'connected':bool(session.get(QuickBooksConnection,1)),'sending_enabled':os.getenv('WORK_INVOICING_ENABLED')=='true'}
-        result['clients']=[{'id':u.id,'email':u.email,'mapping':session.get(QuickBooksClient,u.id)} for u in session.exec(select(User).where(User.role=='company')).all()]
+        result['clients']=[{'id':u.id,'email':u.email,'mapping':session.get(QuickBooksClient,u.id),'customer_sync':sync_view(session.get(QuickBooksCustomerSync,u.id))} for u in session.exec(select(User).where(User.role=='company')).all()]
     return result
 
 @router.patch('/settings')
@@ -105,6 +105,9 @@ def save_rate(bid:int,body:Rate,admin:User=Depends(require_admin),session:Sessio
         terms=terms_for(session,booking.company_id)
         booking.client_payment_due_days=terms['payment_due_days'];booking.client_terms_revision=terms['revision'];session.add(booking)
         audit(session,admin,'booking',bid,'historic_terms_agreed_with_rate',terms)
+    session.flush()
+    from app.quickbooks_customers import queue_customer
+    queue_customer(session,booking)
     audit(session,admin,'booking',bid,'rate_agreed',body.model_dump());session.commit()
     return {'saved':True}
 
@@ -120,7 +123,23 @@ def map_client(cid:int,body:Mapping,admin:User=Depends(require_admin),session:Se
     if (row.revision if row else 0)!=body.expected_revision:raise HTTPException(409,'Reload client mapping')
     row=row or QuickBooksClient(company_id=cid,customer_id=body.customer_id,invoice_email=str(body.invoice_email),revision=0)
     row.customer_id=body.customer_id;row.invoice_email=str(body.invoice_email);row.revision+=1;session.add(row)
+    sync=session.get(QuickBooksCustomerSync,cid)
+    if sync:sync.status='linked';sync.last_error=None;session.add(sync)
     audit(session,admin,'client',cid,'accounting_mapping',body.model_dump());session.commit();return {'saved':True}
+
+def sync_view(row):
+    if not row:return None
+    return {'status':row.status,'last_error':row.last_error,'updated_at':row.updated_at,
+            'can_retry':row.status in ('review','cancelled') and not row.payload_json}
+
+@router.post('/clients/{cid}/retry-transfer')
+def retry_transfer(cid:int,admin:User=Depends(require_admin),session:Session=Depends(get_session)):
+    row=session.exec(select(QuickBooksCustomerSync).where(QuickBooksCustomerSync.company_id==cid).with_for_update()).first()
+    if not row:raise HTTPException(404,'No customer transfer exists')
+    if not sync_view(row)['can_retry']:raise HTTPException(409,'An uncertain creation must be checked and mapped manually')
+    row.status='pending';row.next_attempt_at=datetime.utcnow();row.last_error=None;session.add(row)
+    audit(session,admin,'client',cid,'customer_transfer_retry',{})
+    session.commit();return {'saved':True}
 
 @router.post('/bookings/{bid}/timesheets')
 def submit(bid:int,body:Sheet,user:User=Depends(current_user),session:Session=Depends(get_session)):
