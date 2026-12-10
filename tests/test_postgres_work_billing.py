@@ -33,7 +33,7 @@ def pg_work(monkeypatch):
     engine = create_engine(url, connect_args={'options': f'-csearch_path={schema}'})
     try:
         # Rehearse an additive upgrade from an existing schema, twice.
-        new_tables = {'workbillingsettings', 'bookingrate', 'workaudit', 'worktimesheet', 'workinvoice', 'quickbooksclient', 'quickbooksconnection', 'quickbooksflow', 'contractorinvoice'}
+        new_tables = {'workbillingsettings', 'bookingrate', 'workaudit', 'worktimesheet', 'workinvoice', 'quickbooksclient', 'quickbooksconnection', 'quickbooksflow', 'contractorinvoice', 'quickbookscustomersync'}
         SQLModel.metadata.create_all(engine, tables=[t for t in SQLModel.metadata.sorted_tables if t.name not in new_tables])
         migrate(engine)
         migrate(engine)
@@ -154,3 +154,42 @@ def test_duplicate_contractor_invoice_upload_is_serialised(pg_work,monkeypatch):
     with Session(engine) as s:
         assert len(s.exec(select(ContractorInvoice)).all())==1
         assert not s.exec(select(WorkInvoice)).all()
+
+
+@pytest.mark.parametrize('two_accounts',[False,True])
+def test_customer_transfer_concurrency_does_not_duplicate(pg_work,monkeypatch,two_accounts):
+    from app import quickbooks_customers as q
+    from models.company import Company
+    from models.work_billing import QuickBooksConnection, QuickBooksCustomerSync, QuickBooksClient
+    from datetime import datetime, timedelta
+    app,engine=pg_work
+    monkeypatch.setenv('QBO_REALM_ID','test');monkeypatch.setenv('QBO_ENVIRONMENT','sandbox')
+    with Session(engine) as s:
+        u=s.get(User,2);u.address_line1='1 Test Road';u.city='Cardiff';u.postcode='CF10 1AA';u.country='GB';s.add(u)
+        s.add(Company(owner_id=2,name='Concurrent Test Ltd',postcode='CF10 1AA'))
+        s.add(QuickBooksConnection(id=1,realm_id='test',encrypted_access_token='test',encrypted_refresh_token='test',expires_at=datetime.utcnow()+timedelta(hours=1)))
+        s.add(QuickBooksCustomerSync(company_id=2,booking_id=1));s.commit()
+        if two_accounts:
+            s.add(User(id=3,email=u.email,hashed_password='unused',role='company',is_active=True,is_verified=True,address_line1=u.address_line1,city=u.city,postcode=u.postcode,country='GB'));s.commit()
+            s.add(Company(owner_id=3,name='Concurrent Test Ltd',postcode='CF10 1AA'))
+            s.add(Booking(id=2,booking_request_id=2,company_id=3,talent_id=1,start_date=date(2026,2,1),end_date=date(2026,2,2),start_time=time(8),end_time=time(17),site_name='Test',site_address='UK',contact_name='Test',contact_phone='0'));s.commit()
+            s.add(BookingRate(booking_id=2,contractor_pence=4000,markup_bps=2000,recorded_by=2));s.add(QuickBooksCustomerSync(company_id=3,booking_id=2));s.commit()
+    customers=[];writes=[]
+    class Fake:
+        def __init__(self,s):pass
+        def token(self):return 'test','test'
+        def request(self,method,path,payload=None,params=None):
+            if method=='GET':return {'QueryResponse':{'Customer':customers.copy()}}
+            assert path=='customer';writes.append(payload)
+            customer={**payload,'Id':'10','Active':True};customers.append(customer);return {'Customer':customer}
+    monkeypatch.setattr(q,'QBO',Fake)
+    barrier=Barrier(2)
+    def run(_):
+        with Session(engine) as s:
+            barrier.wait(timeout=10);q.process_customer_sync(s)
+    with ThreadPoolExecutor(max_workers=2) as pool:list(pool.map(run,range(2)))
+    with Session(engine) as s:
+        assert len(writes)==1
+        assert s.get(QuickBooksClient,2).customer_id=='10'
+        assert s.get(QuickBooksCustomerSync,2).status=='linked'
+        if two_accounts:assert s.get(QuickBooksCustomerSync,3).status=='review' and not s.get(QuickBooksClient,3)

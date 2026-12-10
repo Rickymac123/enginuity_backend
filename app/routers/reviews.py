@@ -296,6 +296,8 @@ def send_review_reminders(
     session.commit()
     from app.notifications import deliver_pending
     from app.quickbooks_work import process_pending
+    from app.quickbooks_customers import process_customer_sync
+    process_customer_sync(session)
     process_pending(session)
     notifications = deliver_pending(session)
     return {"sent": sent + notifications["sent"], "failed": failed + notifications["failed"], "candidates": len(verifications), "notifications": notifications}

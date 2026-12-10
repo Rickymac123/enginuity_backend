@@ -283,6 +283,9 @@ def accept_booking_request(
 
     session.add(req)
     session.add(booking)
+    session.flush()
+    from app.quickbooks_customers import queue_customer
+    queue_customer(session,booking)
     enqueue(session, f"booking-accepted:{req.id}", req.company_id, "Booking request accepted",
         "Your booking request has been accepted. Sign in to view the confirmed details.", "/dashboard/company/booking-requests")
     session.commit()

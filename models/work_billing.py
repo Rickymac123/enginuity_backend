@@ -104,3 +104,15 @@ class ContractorInvoice(SQLModel, table=True):
     reviewed_by: Optional[int] = None
     reviewed_at: Optional[datetime] = None
     submitted_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class QuickBooksCustomerSync(SQLModel, table=True):
+    company_id: int = Field(primary_key=True, foreign_key='user.id')
+    booking_id: int = Field(foreign_key='booking.id')
+    status: str = 'pending'
+    attempts: int = 0
+    last_error: Optional[str] = None
+    payload_json: Optional[str] = None
+    realm_id: Optional[str] = None
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    next_attempt_at: datetime = Field(default_factory=datetime.utcnow)
