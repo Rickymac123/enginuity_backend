@@ -19,6 +19,7 @@ def test_multiple_pages_keep_original_totals_and_payment_instructions():
         assert f'Original invoice page {i+1}' in text
         assert 'GBP43.20; VAT GBP7.20; TEST BANK ending1234' in text
         assert 'ContractPros' in text and 'RMC Engineering & Automation Ltd' in text
+        assert len(page.images)>=1
         assert page.mediabox==PdfReader(BytesIO(source)).pages[i].mediabox
 
 
