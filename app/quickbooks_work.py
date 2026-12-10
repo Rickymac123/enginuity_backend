@@ -1,5 +1,7 @@
 """Server-side QuickBooks adapter; default-off, GBP only, no contractor payments."""
 import json, os
+from html import escape
+from auth.emailer import send_email
 from datetime import datetime, timedelta
 from decimal import Decimal
 from urllib.parse import quote
@@ -12,6 +14,11 @@ from app.work_billing import pence
 
 def cipher():return Fernet(os.environ['QBO_TOKEN_ENCRYPTION_KEY'].encode())
 def configured(session):
+    delivery = os.getenv('WORK_INVOICE_DELIVERY', 'quickbooks')
+    if delivery not in ('quickbooks', 'microsoft_graph'):
+        return False
+    if delivery == 'microsoft_graph' and (os.getenv('MAIL_PROVIDER') != 'microsoft_graph' or not all(os.getenv(k) for k in ('MAIL_FROM', 'MS_TENANT_ID', 'MS_CLIENT_ID', 'MS_CLIENT_SECRET'))):
+        return False
     return os.getenv('WORK_INVOICING_ENABLED')=='true' and os.getenv('QBO_ENVIRONMENT') in ('sandbox','production') and all(os.getenv(k) for k in ('QBO_CLIENT_ID','QBO_CLIENT_SECRET','QBO_TOKEN_ENCRYPTION_KEY','QBO_REALM_ID','QBO_SERVICE_ITEM_ID','QBO_SALES_TAX_CODE_ID')) and bool(session.get(QuickBooksConnection,1))
 
 class QBO:
@@ -35,17 +42,38 @@ class QBO:
         if data.get('Fault'):raise RuntimeError('QuickBooks rejected the invoice; review account mappings')
         return data
 
+    def invoice_pdf(self, invoice_id):
+        realm, token = self.token()
+        base = 'https://sandbox-quickbooks.api.intuit.com' if os.getenv('QBO_ENVIRONMENT') == 'sandbox' else 'https://quickbooks.api.intuit.com'
+        response = httpx.get(f'{base}/v3/company/{quote(realm, safe="")}/invoice/{quote(str(invoice_id), safe="")}/pdf', headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/pdf'}, timeout=30)
+        if not response.is_success or not response.content.startswith(b'%PDF-') or len(response.content) > 2_000_000:
+            raise RuntimeError('QuickBooks did not return a valid invoice PDF within the email size limit')
+        return response.content
+
+
+def send_invoice_pdf(row, pdf):
+    if os.getenv('MAIL_PROVIDER') != 'microsoft_graph':
+        raise RuntimeError('Invoice PDF delivery requires Microsoft Graph')
+    test = os.getenv('QBO_ENVIRONMENT') == 'sandbox'
+    number = f'CP-TS-{row.timesheet_id}'
+    subject = ('TEST — DO NOT PAY — ' if test else '') + f'ContractPros invoice {number}'
+    body = ('<p><strong>Test invoice only. Do not pay this invoice.</strong></p>' if test else '')
+    body += f'<p>Please find your RMC Engineering &amp; Automation Ltd invoice for approved ContractPros work attached.</p><p>Invoice: <strong>{escape(number)}</strong><br>Total including VAT: £{Decimal(row.net_pence + row.vat_pence)/100:.2f}<br>Due date: {row.due_date:%d %B %Y}</p><p>Please contact info@contractpros.co.uk if you have any questions.</p>'
+    send_email(json.loads(row.payload_json)['BillEmail']['Address'], subject, body, attachments=[(number + '.pdf', pdf)])
+
 def invoice_payload(sheet,mapping,issue,due):
     return {'DocNumber':f'CP-TS-{sheet.id}','CustomerRef':{'value':mapping.customer_id},'TxnDate':issue.isoformat(),'DueDate':due.isoformat(),'CurrencyRef':{'value':'GBP'},'GlobalTaxCalculation':'TaxExcluded','BillEmail':{'Address':mapping.invoice_email},'CustomerMemo':{'value':f'ContractPros — RMC Engineering & Automation Ltd. Booking {sheet.booking_id}, week commencing {sheet.week_start}. Approved timesheet {sheet.id}.'},'PrivateNote':f'ContractPros timesheet {sheet.id}', 'Line':[{'Amount':float(Decimal(sheet.net_pence)/100),'Description':f'ContractPros approved work — booking {sheet.booking_id}, week {sheet.week_start}; {sheet.total_minutes} minutes, {sheet.unit} rate GBP{Decimal(sheet.client_rate_pence)/100:.2f}.','DetailType':'SalesItemLineDetail','SalesItemLineDetail':{'ItemRef':{'value':os.environ['QBO_SERVICE_ITEM_ID']},'TaxCodeRef':{'value':os.environ['QBO_SALES_TAX_CODE_ID']},'Qty':1,'UnitPrice':float(Decimal(sheet.net_pence)/100)}}]}
 
 def verify_invoice(inv,row):
     expected=json.loads(row.payload_json)
-    if inv.get('DocNumber')!=expected['DocNumber'] or inv.get('CustomerRef',{}).get('value')!=expected['CustomerRef']['value'] or inv.get('CurrencyRef',{}).get('value')!='GBP' or pence(Decimal(str(inv.get('TotalAmt',-1)))*100)!=row.net_pence+row.vat_pence or inv.get('DueDate')!=row.due_date.isoformat():
+    if inv.get('DocNumber')!=expected['DocNumber'] or inv.get('CustomerRef',{}).get('value')!=expected['CustomerRef']['value'] or inv.get('CurrencyRef',{}).get('value')!='GBP' or pence(Decimal(str(inv.get('TotalAmt',-1)))*100)!=row.net_pence+row.vat_pence or inv.get('DueDate')!=row.due_date.isoformat() or pence(Decimal(str(inv.get('TxnTaxDetail',{}).get('TotalTax',-1)))*100)!=row.vat_pence or inv.get('TxnDate')!=row.issue_date.isoformat():
         raise RuntimeError('QuickBooks invoice differs from approved charges; admin reconciliation required')
     return inv
 
 def process_pending(session,only_timesheet=None):
     if not configured(session):return
+    if os.getenv('WORK_INVOICE_DELIVERY', 'quickbooks') not in ('quickbooks', 'microsoft_graph'):
+        return  # Unknown delivery configuration must never fall back to a send.
     # Rotate credentials in their own committed transaction, never commit an invoice lock here.
     try:
         QBO(session).token();session.commit()
@@ -74,6 +102,22 @@ def process_pending(session,only_timesheet=None):
                 row=session.exec(select(WorkInvoice).where(WorkInvoice.id==row.id).with_for_update()).one()
                 if row.status!='created':continue
             inv=verify_invoice(api.request('GET',f'invoice/{row.provider_id}').get('Invoice',{}),row)
+            if os.getenv('WORK_INVOICE_DELIVERY') == 'microsoft_graph':
+                # Never duplicate a prior QuickBooks submission during migration.
+                if inv.get('EmailStatus') == 'EmailSent':
+                    raise RuntimeError('Prior QuickBooks email requires manual delivery reconciliation')
+                pdf = api.invoice_pdf(row.provider_id)
+                # Commit the uncertain-send marker BEFORE the external side effect.
+                row.status = 'sending_microsoft'; session.add(row); session.commit()
+                row = session.exec(select(WorkInvoice).where(WorkInvoice.id == row.id).with_for_update()).one()
+                if row.status != 'sending_microsoft': continue
+                send_invoice_pdf(row, pdf)
+                row.status = 'email_submitted'
+                row.sent_at = datetime.utcnow()
+                row.last_error = None
+                row.balance_pence = pence(Decimal(str(inv.get('Balance', 0))) * 100)
+                row.attempts += 1; session.add(row); session.commit()
+                continue
             if inv.get('EmailStatus')!='EmailSent':
                 row.status='sending';session.add(row);session.commit()
                 row=session.exec(select(WorkInvoice).where(WorkInvoice.id==row.id).with_for_update()).one()
