@@ -81,3 +81,57 @@ def test_schema_does_not_accept_truthy_consent_strings():
     assert UserCreate(**valid,marketing_consent=True,marketing_campaign="linkedin").marketing_consent is True
     with pytest.raises(ValidationError):UserCreate(**valid,marketing_consent="true")
     with pytest.raises(ValidationError):UserCreate(**valid,marketing_campaign="personal@example.com")
+
+
+@pytest.mark.parametrize("code", ["cp-contractor-introduction-v1", "cp-business-introduction-v1"])
+def test_email_campaign_committed_only(context, code):
+    engine, s = context
+    ensure_attribution_coverage(engine)
+    data = payload(); data.marketing_campaign = code; data.marketing_consent = True
+    create_account(s, data, "synthetic"); s.rollback()
+    assert s.exec(select(RegistrationAttribution)).all() == []
+    create_account(s, data, "synthetic"); s.commit()
+    event = s.exec(select(RegistrationAttribution)).one()
+    assert event.channel == code
+    from datetime import timedelta
+    report = attribution_summary(s, event.created_at-timedelta(seconds=1), event.created_at+timedelta(seconds=1), [{"date":event.created_at.replace(tzinfo=__import__('datetime').timezone.utc).astimezone(__import__('zoneinfo').ZoneInfo('Europe/London')).date().isoformat()}])
+    assert report["email_campaigns"]["rows"] == [{"date": event.created_at.replace(tzinfo=__import__('datetime').timezone.utc).astimezone(__import__('zoneinfo').ZoneInfo('Europe/London')).date().isoformat(), "campaign": code, "count": 1}]
+    assert report["rows"][0]["channel"] == "unknown"  # Legacy social report compatibility
+    assert "event_id" not in str(report) and data.email not in str(report)
+    with pytest.raises(exceptions.UserAlreadyExists): create_account(s, data, "synthetic")
+    s.rollback()
+    assert len(s.exec(select(RegistrationAttribution)).all()) == 1
+    data = payload("no-consent@example.com"); data.marketing_campaign = code
+    create_account(s, data, "synthetic"); s.commit()
+    assert len([r for r in s.exec(select(RegistrationAttribution)).all() if r.channel == code]) == 1
+
+def test_populated_email_report_access_and_mixed_legacy_buckets(context, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.routers.marketing_metrics import router
+    from app.db import get_session
+    from auth.deps import current_user
+    from models.registration_metrics import ensure_registration_coverage
+    engine, s = context
+    ensure_registration_coverage(engine); ensure_attribution_coverage(engine)
+    codes = ['cp-contractor-introduction-v1', 'cp-business-introduction-v1', None]
+    for i, code in enumerate(codes):
+        data = UserCreate(email=f'email-test-{i}@example.com',password='test-password-long',role='company',first_name='Test',last_name='User',phone='000',address_line1='Test',address_line2='',city='Test',postcode='TEST',country='UK',marketing_consent=code is not None,marketing_campaign=code)
+        create_account(s,data,'synthetic');s.commit()
+    app=FastAPI();app.include_router(router);app.dependency_overrides[get_session]=lambda:s
+    client=TestClient(app);token='synthetic-count-token-'+'a'*40;monkeypatch.setenv('MIA_SIGNUP_METRICS_TOKEN',token)
+    assert client.get('/internal/marketing/signups').status_code==401
+    response=client.get('/internal/marketing/signups?period=today',headers={'Authorization':'Bearer '+token})
+    assert response.status_code==200 and response.headers['cache-control']=='no-store'
+    report=response.json()['conversions']
+    assert sorted((r['campaign'],r['count']) for r in report['email_campaigns']['rows'])==[(codes[1],1),(codes[0],1)]
+    assert [(r['channel'],r['count']) for r in report['rows']]==[('unknown',3)]
+    assert '@example.com' not in response.text and 'event_id' not in response.text
+    active=User(email='admin-test@example.com',hashed_password='synthetic',role='professional')
+    app.dependency_overrides[current_user]=lambda:active
+    assert client.get('/admin/marketing-signups').status_code==403
+    active.role='admin';admin=client.get('/admin/marketing-signups?period=today')
+    assert admin.status_code==200
+    assert admin.json()['conversions']['email_campaigns']==report['email_campaigns']
+
+

@@ -9,6 +9,7 @@ from sqlmodel import SQLModel, Field, Session, select
 from models.registration_metrics import utc_now
 
 CHANNELS = frozenset({"linkedin", "facebook", "instagram"})
+EMAIL_CAMPAIGNS = frozenset(('cp-contractor-introduction-v1', 'cp-business-introduction-v1'))
 
 
 class RegistrationAttribution(SQLModel, table=True):
@@ -38,7 +39,7 @@ def ensure_attribution_coverage(engine):
 
 def campaign_channel(payload):
     code = getattr(payload, "marketing_campaign", None)
-    return code if getattr(payload, "marketing_consent", False) is True and isinstance(code, str) and code in CHANNELS else "unknown"
+    return code if getattr(payload, "marketing_consent", False) is True and isinstance(code, str) and code in CHANNELS | EMAIL_CAMPAIGNS else "unknown"
 
 
 def attribution_summary(session, start, end, daily):
@@ -49,6 +50,7 @@ def attribution_summary(session, start, end, daily):
     session.exec(delete(RegistrationAttribution).where(RegistrationAttribution.created_at < end-timedelta(days=90)))
     session.commit()
     rows = []
+    email_rows = []
     uk = ZoneInfo("Europe/London")
     for day in daily:
         a = datetime.fromisoformat(day["date"]).replace(tzinfo=uk)
@@ -61,9 +63,17 @@ def attribution_summary(session, start, end, daily):
             RegistrationAttribution.created_at >= low,
             RegistrationAttribution.created_at < high).group_by(RegistrationAttribution.channel)).all()
         for channel, count in result:
+            if channel in EMAIL_CAMPAIGNS:
+                email_rows.append({"date": day["date"], "campaign": channel, "count": count})
             rows.append({"date": day["date"], "channel": channel if channel in CHANNELS else "unknown", "count": count})
+    combined = {}
+    for row in rows:
+        key = (row["date"], row["channel"])
+        combined[key] = combined.get(key, 0) + row["count"]
+    rows = [{"date": day, "channel": channel, "count": count} for (day, channel), count in combined.items()]
     return {"status": "ready", "goal": "New Contract Pros accounts",
             "coverage_started_at": coverage.started_at.isoformat()+"Z", "rows": rows,
+            "email_campaigns": {"status": "ready", "rows": email_rows, "campaigns": sorted(EMAIL_CAMPAIGNS), "model": "Allowlisted visitor-reported campaign at signup with explicit analytics consent", "goal": "Completed new accounts", "notice": "Anonymous campaign-linked account creations, including test and unverified accounts. Not unique email recipients, placements, revenue or proof of causation. No historical backfill."},
             "campaign": "cp_launch_01", "content": "video_01", "medium": "organic_social",
             "model": "First recognised launch campaign with analytics consent, within 30 days",
             "notice": "Committed new professional, company and agency accounts, including unverified and test accounts. "

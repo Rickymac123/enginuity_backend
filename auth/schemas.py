@@ -43,7 +43,7 @@ class UserRead(schemas.BaseUser[int]):
 class UserCreate(schemas.BaseUserCreate):
     password: str = Field(min_length=12, max_length=128)
     profession_category: Optional[str] = None
-    marketing_campaign: Optional[Literal["linkedin", "facebook", "instagram"]] = None
+    marketing_campaign: Optional[Literal["linkedin", "facebook", "instagram", "cp-contractor-introduction-v1", "cp-business-introduction-v1"]] = None
     marketing_consent: StrictBool = False
 
     @model_validator(mode="before")
