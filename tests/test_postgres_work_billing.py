@@ -95,3 +95,39 @@ def test_approval_races_do_not_duplicate_or_overwrite(pg_work,second_action):
         assert not s.exec(select(WorkInvoice)).all()
         actions=s.exec(select(WorkAudit).where(WorkAudit.entity=='timesheet',WorkAudit.entity_id==sid,WorkAudit.action.in_(['approved','returned']))).all()
         assert len(actions)==1
+
+def test_disconnect_waits_for_inflight_oauth_callback(pg_work,monkeypatch):
+    from threading import Event
+    from datetime import datetime,timedelta
+    import hashlib
+    from cryptography.fernet import Fernet
+    from app.routers import quickbooks_connect as q
+    from models.work_billing import QuickBooksFlow,QuickBooksConnection
+    app,engine=pg_work
+    for k,v in {'QBO_CLIENT_ID':'test','QBO_CLIENT_SECRET':'test','QBO_REDIRECT_URI':'http://localhost/callback','QBO_REALM_ID':'test-realm','QBO_TOKEN_ENCRYPTION_KEY':Fernet.generate_key().decode()}.items():monkeypatch.setenv(k,v)
+    entered=Event();release=Event();disconnect_started=Event();calls=[]
+    with Session(engine) as s:
+        s.add(QuickBooksFlow(state_hash=hashlib.sha256(b'test-state').hexdigest(),admin_id=2,expires_at=datetime.utcnow()+timedelta(minutes=5)));s.commit()
+    class Response:
+        is_success=True;status_code=200
+        def json(self):return {'access_token':'test-access','refresh_token':'test-refresh','expires_in':3600}
+    def provider(url,**kwargs):
+        calls.append(url)
+        if url.endswith('/bearer'):
+            entered.set();assert release.wait(10)
+        return Response()
+    monkeypatch.setattr(q.httpx,'post',provider)
+    def connect():
+        with Session(engine) as s:return q.callback('test-state',code='test-code',realmId='test-realm',admin=s.get(User,2),session=s)
+    def disconnect():
+        with Session(engine) as s:
+            admin=s.get(User,2);disconnect_started.set()
+            return q.disconnect(admin=admin,session=s)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first=pool.submit(connect);assert entered.wait(10)
+        second=pool.submit(disconnect);assert disconnect_started.wait(10)
+        assert not second.done()
+        release.set();assert first.result(timeout=10).status_code==303
+        assert second.result(timeout=10)['connected'] is False
+    with Session(engine) as s:assert s.get(QuickBooksConnection,1) is None
+    assert len(calls)==2 and calls[-1].endswith('/revoke')
